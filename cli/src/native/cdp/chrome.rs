@@ -20,7 +20,26 @@ pub struct ChromeProcess {
 
 impl ChromeProcess {
     pub fn kill(&mut self) {
+        // On Windows, child.kill() only terminates the main Chrome process,
+        // leaving renderer/GPU/utility/crashpad helpers orphaned. Use
+        // taskkill /T /F to walk the process tree rooted at the child PID
+        // and force-terminate every descendant before falling back to
+        // child.kill(). This prevents the process leaks reported in #1506,
+        // where repeated failed launches accumulated hundreds of orphaned
+        // Chrome processes.
+        #[cfg(windows)]
+        {
+            let pid = self.child.id().to_string();
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .and_then(|mut c| c.wait());
+        }
+
         let _ = self.child.kill();
+
         // On Unix, kill the entire process group to ensure Chrome helper
         // processes (GPU, renderer, utility, crashpad) are also terminated.
         // This prevents orphaned Chrome processes from blocking the user's
@@ -667,6 +686,23 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
                 Ok(())
             });
         }
+    }
+
+    // On Windows, spawn Chrome in a detached process group so it survives
+    // the daemon's console handle closure. Without these flags, Chrome
+    // inherits the daemon's console and exits silently (exit code 0) when
+    // the daemon's stdin/stdout/stderr pipes are broken, before it can
+    // write DevToolsActivePort (issues #1506, #868). DETACHED_PROCESS
+    // (0x8) detaches from the parent's console, CREATE_NEW_PROCESS_GROUP
+    // (0x200) gives Ctrl+C isolation, and CREATE_NO_WINDOW (0x08000000)
+    // suppresses the console window flash in headed mode.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
 
     let mut child = cmd.spawn().map_err(|e| {

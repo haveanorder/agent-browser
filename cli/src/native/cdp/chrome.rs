@@ -12,6 +12,10 @@ pub struct ChromeProcess {
     /// On Unix, the process group ID used to kill the entire Chrome process tree.
     #[cfg(unix)]
     pgid: Option<i32>,
+    /// Windows Job Object that owns the complete Chrome process tree. Its
+    /// kill-on-close limit also cleans up helpers if the daemon is terminated.
+    #[cfg(windows)]
+    job: WindowsJob,
     /// Private Xvfb server auto-started for headed mode on displayless Linux
     /// hosts. Dropped (and killed) after the Chrome tree is torn down.
     #[cfg(target_os = "linux")]
@@ -20,25 +24,13 @@ pub struct ChromeProcess {
 
 impl ChromeProcess {
     pub fn kill(&mut self) {
-        // On Windows, child.kill() only terminates the main Chrome process,
-        // leaving renderer/GPU/utility/crashpad helpers orphaned. Use
-        // taskkill /T /F to walk the process tree rooted at the child PID
-        // and force-terminate every descendant before falling back to
-        // child.kill(). This prevents the process leaks reported in #1506,
-        // where repeated failed launches accumulated hundreds of orphaned
-        // Chrome processes.
-        #[cfg(windows)]
-        {
-            let pid = self.child.id().to_string();
-            let _ = Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .and_then(|mut c| c.wait());
-        }
-
         let _ = self.child.kill();
+
+        // On Windows, terminate the Job Object after stopping the root process.
+        // This uses the process handle owned by the job rather than a reusable PID,
+        // so repeated cleanup cannot target an unrelated process.
+        #[cfg(windows)]
+        self.job.terminate();
 
         // On Unix, kill the entire process group to ensure Chrome helper
         // processes (GPU, renderer, utility, crashpad) are also terminated.
@@ -80,6 +72,77 @@ impl ChromeProcess {
         }
 
         self.kill();
+    }
+}
+
+#[cfg(windows)]
+struct WindowsJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl WindowsJob {
+    fn assign(child: &Child) -> Result<Self, String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        // SAFETY: the Win32 structures are plain data for which an all-zero
+        // value is the documented baseline. Handles are checked before use and
+        // owned by WindowsJob after successful creation.
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle == 0 {
+                return Err(format!(
+                    "Failed to create Chrome Job Object: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &limits as *const _ as *const std::ffi::c_void,
+                std::mem::size_of_val(&limits) as u32,
+            ) == 0
+            {
+                let error = std::io::Error::last_os_error();
+                windows_sys::Win32::Foundation::CloseHandle(handle);
+                return Err(format!("Failed to configure Chrome Job Object: {}", error));
+            }
+
+            let process_handle = child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+            if AssignProcessToJobObject(handle, process_handle) == 0 {
+                let error = std::io::Error::last_os_error();
+                windows_sys::Win32::Foundation::CloseHandle(handle);
+                return Err(format!("Failed to assign Chrome to Job Object: {}", error));
+            }
+
+            Ok(Self { handle })
+        }
+    }
+
+    fn terminate(&self) {
+        // SAFETY: handle is a live Job Object owned by self.
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.handle, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsJob {
+    fn drop(&mut self) {
+        // Closing the last handle triggers JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+        // SAFETY: WindowsJob exclusively owns this valid handle.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
     }
 }
 
@@ -688,26 +751,32 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
         }
     }
 
-    // On Windows, spawn Chrome in a detached process group so it survives
-    // the daemon's console handle closure. Without these flags, Chrome
-    // inherits the daemon's console and exits silently (exit code 0) when
-    // the daemon's stdin/stdout/stderr pipes are broken, before it can
-    // write DevToolsActivePort (issues #1506, #868). DETACHED_PROCESS
-    // (0x8) detaches from the parent's console, CREATE_NEW_PROCESS_GROUP
-    // (0x200) gives Ctrl+C isolation, and CREATE_NO_WINDOW (0x08000000)
-    // suppresses the console window flash in headed mode.
+    // On Windows, isolate Chrome from the daemon's console control events.
+    // DETACHED_PROCESS prevents console inheritance for console processes,
+    // while CREATE_NEW_PROCESS_GROUP prevents the daemon's Ctrl+C handling
+    // from propagating into Chrome's process group.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x00000008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+        };
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
 
     let mut child = cmd.spawn().map_err(|e| {
         cleanup_temp_dir(&temp_user_data_dir);
         format!("Failed to launch Chrome at {:?}: {}", chrome_path, e)
+    })?;
+
+    // Establish Windows process-tree ownership before any launch checks. If a
+    // later DevTools or stderr path returns early, dropping this local job
+    // closes its handle and terminates Chrome plus every helper process.
+    #[cfg(windows)]
+    let job = WindowsJob::assign(&child).inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+        cleanup_temp_dir(&temp_user_data_dir);
     })?;
 
     // Shared overall deadline so we don't double-wait (poll + stderr fallback).
@@ -754,6 +823,8 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
         temp_user_data_dir,
         #[cfg(unix)]
         pgid,
+        #[cfg(windows)]
+        job,
         #[cfg(target_os = "linux")]
         xvfb,
     })
@@ -2065,12 +2136,16 @@ mod tests {
             // We can't actually spawn Chrome here, but we can verify the Drop
             // logic by creating a small helper process.
             let child = spawn_noop_child();
+            #[cfg(windows)]
+            let job = WindowsJob::assign(&child).expect("dummy child should join Job Object");
             let _process = ChromeProcess {
                 child,
                 ws_url: String::new(),
                 temp_user_data_dir: Some(dir.clone()),
                 #[cfg(unix)]
                 pgid: None,
+                #[cfg(windows)]
+                job,
                 #[cfg(target_os = "linux")]
                 xvfb: None,
             };
